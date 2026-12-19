@@ -92,13 +92,18 @@ export default defineConfig(({ mode }) => {
       ],
     },
     server: {
-      port: 5173,
-      // Do not set `server.hmr.port` without the real listen port: if 5173 is busy Vite uses 5174+
-      // and a mismatched HMR URL breaks the websocket and can corrupt the client bundle.
+      // Bind IPv4 so http://127.0.0.1:5180 works on Windows (localhost can be ::1 only).
+      host: "127.0.0.1",
+      // 5180 keeps Inventory off 5173, which the local TRUST Accounting Vite app uses.
+      port: Number(env.VITE_DEV_PORT || "5180") || 5180,
+      strictPort: false,
+      // Do not set `server.hmr.port` without the real listen port: if the chosen port is busy
+      // Vite uses the next free one, and a mismatched HMR URL breaks the websocket.
       proxy: { ...apiProxy },
     },
     preview: {
-      port: 5173,
+      host: "127.0.0.1",
+      port: Number(env.VITE_DEV_PORT || "5180") || 5180,
       proxy: { ...apiProxy },
     },
     appType: "spa",

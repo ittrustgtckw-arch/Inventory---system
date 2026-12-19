@@ -89,6 +89,34 @@ export const Alerts: React.FC = () => {
   const [stockMailSettingsLoading, setStockMailSettingsLoading] = useState(false);
   const [stockMailToggleMessage, setStockMailToggleMessage] = useState("");
   const [stockMailToggleState, setStockMailToggleState] = useState<"" | "ok" | "err">("");
+  const [accountingStatus, setAccountingStatus] = useState<{
+    configured?: boolean;
+    enabled?: boolean;
+    lastSchedulerRunAt?: string | null;
+    companies?: Record<
+      string,
+      {
+        closingStock?: {
+          status?: string;
+          lastRunAt?: string | null;
+          lastSuccessAt?: string | null;
+          periodMonth?: string | null;
+          lineCount?: number;
+          message?: string;
+        };
+        fixedAssets?: {
+          status?: string;
+          lastRunAt?: string | null;
+          lastSuccessAt?: string | null;
+          assetCount?: number;
+          message?: string;
+        };
+      }
+    >;
+  } | null>(null);
+  const [accountingSyncLoading, setAccountingSyncLoading] = useState(false);
+  const [accountingSyncMessage, setAccountingSyncMessage] = useState("");
+  const [accountingSyncState, setAccountingSyncState] = useState<"" | "ok" | "err">("");
   const [severityFilter, setSeverityFilter] = useState<SeverityFilter>("all");
   const [sortKey, setSortKey] = useState<SortKey>("dueDate");
   const [sortDir, setSortDir] = useState<SortDir>("asc");
@@ -134,7 +162,71 @@ export const Alerts: React.FC = () => {
         setStockMailEnabled(Boolean(data.enabled));
       })
       .finally(() => setStockMailSettingsLoading(false));
+
+    fetch("/api/accounting/sync/status", {
+      headers: { Authorization: `Bearer ${token}` },
+    })
+      .then(async (r) => {
+        const data = await r.json().catch(() => ({}));
+        if (!r.ok || !data?.success) return;
+        setAccountingStatus(data);
+      })
+      .catch(() => setAccountingStatus(null));
   }, [role]);
+
+  const runAccountingSyncNow = async () => {
+    if (role !== "manager") return;
+    const token = getAuthToken();
+    if (!token) return;
+    setAccountingSyncLoading(true);
+    setAccountingSyncMessage("");
+    setAccountingSyncState("");
+    try {
+      const res = await fetch("/api/accounting/sync/run", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ company: "all", includeAssets: true }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data?.success === false) {
+        setAccountingSyncState("err");
+        setAccountingSyncMessage(
+          typeof data?.message === "string" && data.message.trim()
+            ? data.message
+            : `Accounting sync failed (HTTP ${res.status}).`
+        );
+        if (data?.status) setAccountingStatus(data.status);
+        return;
+      }
+      setAccountingSyncState("ok");
+      setAccountingSyncMessage("Accounting sync completed for GTC and FACTORY.");
+      if (data?.status) setAccountingStatus(data.status);
+    } catch {
+      setAccountingSyncState("err");
+      setAccountingSyncMessage("Network error while syncing to Accounting.");
+    } finally {
+      setAccountingSyncLoading(false);
+    }
+  };
+
+  const accountingStatusLabel = (status?: string) => {
+    const s = String(status || "idle").toLowerCase();
+    if (s === "connected") return "Connected";
+    if (s === "failed") return "Failed";
+    if (s === "skipped") return "Skipped";
+    return "Awaiting sync";
+  };
+
+  const accountingStatusClass = (status?: string) => {
+    const s = String(status || "idle").toLowerCase();
+    if (s === "connected") return "text-success";
+    if (s === "failed") return "text-danger";
+    if (s === "skipped") return "text-muted";
+    return "text-warning";
+  };
 
   const filteredSorted = useMemo(() => {
     const q = safeLower(query).trim();
@@ -361,6 +453,84 @@ export const Alerts: React.FC = () => {
           {stockMailToggleMessage}
         </div>
       ) : null}
+
+      {role === "manager" ? (
+        <div className="card border-0 shadow-sm mb-3 accounting-sync-panel">
+          <div className="card-body py-3">
+            <div className="d-flex flex-wrap align-items-start justify-content-between gap-2 mb-2">
+              <div>
+                <h2 className="h6 mb-1">TRUST Accounting sync</h2>
+                <p className="text-muted small mb-0">
+                  Automatic nightly push of closing stock (and equipment masters) to Accounting for GTC and FACTORY.
+                  Accountants do not need to capture closing stock manually.
+                </p>
+              </div>
+              <button
+                type="button"
+                className="ghost-button stock-export-btn"
+                onClick={() => void runAccountingSyncNow()}
+                disabled={accountingSyncLoading || accountingStatus?.configured === false}
+                title="Run closing-stock + fixed-assets sync now"
+              >
+                <i className="bi bi-cloud-upload me-1" />
+                {accountingSyncLoading ? "Syncing…" : "Sync now"}
+              </button>
+            </div>
+            {accountingStatus?.configured === false ? (
+              <div className="alert alert-warning py-2 small mb-2">
+                Not configured. Set <code>ACCOUNTING_API_BASE_URL</code> and <code>ACCOUNTING_API_TOKEN</code> on the API service.
+              </div>
+            ) : null}
+            {accountingSyncMessage ? (
+              <div
+                className={`alert ${accountingSyncState === "err" ? "alert-danger" : "alert-success"} py-2 small mb-2`}
+                role={accountingSyncState === "err" ? "alert" : "status"}
+              >
+                {accountingSyncMessage}
+              </div>
+            ) : null}
+            <div className="small text-muted mb-2">
+              Last scheduler run:{" "}
+              {accountingStatus?.lastSchedulerRunAt
+                ? String(accountingStatus.lastSchedulerRunAt).replace("T", " ").slice(0, 19)
+                : "—"}
+            </div>
+            <div className="row g-2">
+              {(["GTC", "FACTORY"] as const).map((company) => {
+                const row = accountingStatus?.companies?.[company];
+                const closing = row?.closingStock;
+                const assets = row?.fixedAssets;
+                return (
+                  <div className="col-md-6" key={company}>
+                    <div className="border rounded-3 p-2 h-100 bg-light">
+                      <div className="fw-semibold mb-1">{company}</div>
+                      <div>
+                        Closing stock:{" "}
+                        <span className={accountingStatusClass(closing?.status)}>{accountingStatusLabel(closing?.status)}</span>
+                        {closing?.periodMonth ? ` · ${closing.periodMonth}` : ""}
+                        {typeof closing?.lineCount === "number" ? ` · ${closing.lineCount} lines` : ""}
+                      </div>
+                      <div className="text-muted">
+                        Last success:{" "}
+                        {closing?.lastSuccessAt
+                          ? String(closing.lastSuccessAt).replace("T", " ").slice(0, 19)
+                          : "—"}
+                      </div>
+                      {closing?.message ? <div className="text-muted">{closing.message}</div> : null}
+                      <div className="mt-1">
+                        Fixed assets:{" "}
+                        <span className={accountingStatusClass(assets?.status)}>{accountingStatusLabel(assets?.status)}</span>
+                        {typeof assets?.assetCount === "number" ? ` · ${assets.assetCount}` : ""}
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+      ) : null}
+
       {loading && <p className="text-muted">{t("common.loading")}</p>}
 
       <div className="stock-stats">

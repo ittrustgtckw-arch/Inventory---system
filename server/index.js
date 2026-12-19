@@ -14,6 +14,13 @@ const nodemailer = require("nodemailer");
 const { MongoClient } = require("mongodb");
 const { Readable } = require("stream");
 const cloudinary = require("cloudinary").v2;
+const { isAccountingConfigured, getAccountingBaseUrl } = require("./accountingClient");
+const {
+  createAccountingSyncController,
+  createDefaultAccountingSyncState,
+  normalizeAccountingSyncState,
+  formatPeriodMonth,
+} = require("./accountingSync");
 
 const app = express();
 const corsOrigins = String(process.env.CORS_ORIGIN || process.env.FRONTEND_URL || "*")
@@ -289,6 +296,9 @@ let mongoPersistTimer = null;
 // Default OFF; Mongo/data.json may set true. If `process.env.STOCK_ALERT_MAIL_ENABLED` is set (including "false"),
 // `applyStockAlertMailEnvOverride()` after hydrate forces that value — stops emails even when DB still has true.
 let stockAlertMailEnabled = String(process.env.STOCK_ALERT_MAIL_ENABLED || "false").trim().toLowerCase() === "true";
+/** Persisted Inventory → Accounting sync status (per GTC / FACTORY). */
+let accountingSyncState = createDefaultAccountingSyncState();
+let accountingSync = null;
 
 function applyStockAlertMailEnvOverride() {
   const raw = process.env.STOCK_ALERT_MAIL_ENABLED;
@@ -438,6 +448,11 @@ function hydrateStoreFromData(data) {
   if (data && typeof data.stockAlertMailEnabled === "boolean") {
     stockAlertMailEnabled = Boolean(data.stockAlertMailEnabled);
   }
+  if (data && data.accountingSyncState && typeof data.accountingSyncState === "object") {
+    accountingSyncState = normalizeAccountingSyncState(data.accountingSyncState);
+  } else {
+    accountingSyncState = createDefaultAccountingSyncState();
+  }
   if (data && data.companies && typeof data.companies === "object") {
     companyStore = Object.create(null);
     COMPANY_IDS.forEach((companyId) => {
@@ -531,6 +546,7 @@ function extractPersistableState() {
     companies: companyStore,
     users: usersPersisted,
     stockAlertMailEnabled,
+    accountingSyncState,
   };
 }
 
@@ -1277,7 +1293,37 @@ function equipmentFields(body, existing = {}) {
     complianceNotes: String((body.complianceNotes != null ? body.complianceNotes : existing.complianceNotes) || "").trim(),
     clientId: body.clientId != null ? (body.clientId || null) : (existing.clientId || null),
     projectId: body.projectId != null ? (body.projectId || null) : (existing.projectId || null),
+    // Optional CapEx fields (Accounting sync); blank/0 when not maintained in Inventory.
+    acquisitionCost:
+      body.acquisitionCost != null
+        ? Number(body.acquisitionCost)
+        : existing.acquisitionCost != null
+          ? Number(existing.acquisitionCost)
+          : 0,
+    salvageValue:
+      body.salvageValue != null
+        ? Number(body.salvageValue)
+        : existing.salvageValue != null
+          ? Number(existing.salvageValue)
+          : 0,
+    usefulLifeMonths:
+      body.usefulLifeMonths != null
+        ? Number(body.usefulLifeMonths)
+        : existing.usefulLifeMonths != null
+          ? Number(existing.usefulLifeMonths)
+          : 60,
+    assetHorizon: String((body.assetHorizon != null ? body.assetHorizon : existing.assetHorizon) || "").trim(),
   };
+}
+
+function queueFixedAssetsAccountingSync(reason) {
+  if (!accountingSync || !isAccountingConfigured()) return;
+  const companyId = activeCompanyId;
+  Promise.resolve()
+    .then(() => accountingSync.syncFixedAssetsToAccounting(companyId))
+    .catch((err) => {
+      console.error(`[accounting] queued fixed-assets sync failed (${reason}):`, err?.message || err);
+    });
 }
 
 app.post("/api/auth/login", (req, res) => {
@@ -1878,11 +1924,13 @@ app.post("/api/equipment", requireCanEdit, (req, res) => {
   }
   const item = { id: id(), ...fields };
   equipment.push(item);
+  persistData();
   logActivity(req.user, {
     section: "Equipment",
     action: "Added equipment record",
     details: `${item.type} - ${item.name}${item.serialNumber ? ` (Serial: ${item.serialNumber})` : ""}`,
   });
+  queueFixedAssetsAccountingSync("equipment-create");
   res.status(201).json(item);
 });
 
@@ -1911,11 +1959,13 @@ app.put("/api/equipment/:id", requireCanEdit, (req, res) => {
   }
   const item = { ...equipment[idx], ...fields };
   equipment[idx] = item;
+  persistData();
   logActivity(req.user, {
     section: "Equipment",
     action: "Updated equipment record",
     details: `${item.type} - ${item.name}${item.serialNumber ? ` (Serial: ${item.serialNumber})` : ""}`,
   });
+  queueFixedAssetsAccountingSync("equipment-update");
   res.json(item);
 });
 
@@ -3197,6 +3247,64 @@ app.post("/api/alerts/stock-email/settings", requireManager, (req, res) => {
   });
 });
 
+app.get("/api/accounting/sync/status", requireManager, (_req, res) => {
+  if (!accountingSync) initAccountingSyncController();
+  res.json({ success: true, ...accountingSync.getPublicStatus() });
+});
+
+app.post("/api/accounting/sync/run", requireManager, async (req, res) => {
+  if (!accountingSync) initAccountingSyncController();
+  if (!isAccountingConfigured()) {
+    return res.status(400).json({
+      success: false,
+      message: "Accounting sync is not configured. Set ACCOUNTING_API_BASE_URL and ACCOUNTING_API_TOKEN (or username/password).",
+    });
+  }
+  const body = req.body || {};
+  const periodMonth = String(body.periodMonth || formatPeriodMonth()).trim();
+  const includeAssets = body.includeAssets !== false;
+  const rawCompany = String(body.company || "all").trim().toUpperCase();
+  const targets = [];
+  if (rawCompany === "ALL" || rawCompany === "") {
+    targets.push({ inventoryCompanyId: "trust_general", accounting: "GTC" });
+    targets.push({ inventoryCompanyId: "trust_factory", accounting: "FACTORY" });
+  } else if (rawCompany === "GTC") {
+    targets.push({ inventoryCompanyId: "trust_general", accounting: "GTC" });
+  } else if (rawCompany === "FACTORY") {
+    targets.push({ inventoryCompanyId: "trust_factory", accounting: "FACTORY" });
+  } else {
+    return res.status(400).json({ success: false, message: 'company must be "GTC", "FACTORY", or "all".' });
+  }
+
+  const results = [];
+  for (const t of targets) {
+    // Sequential per company to keep company bind isolation clear.
+    // eslint-disable-next-line no-await-in-loop
+    const closing = await accountingSync.syncClosingStockToAccounting(t.inventoryCompanyId, periodMonth, {
+      notes: "Manual sync from Inventory App (manager)",
+    });
+    let assets = null;
+    if (includeAssets) {
+      // eslint-disable-next-line no-await-in-loop
+      assets = await accountingSync.syncFixedAssetsToAccounting(t.inventoryCompanyId);
+    }
+    results.push({ company: t.accounting, closingStock: closing, fixedAssets: assets });
+  }
+
+  logActivity(req.user, {
+    section: "Accounting",
+    action: "Ran inventory → accounting sync",
+    details: `company=${rawCompany}; period=${periodMonth}; includeAssets=${includeAssets}`,
+  });
+
+  res.json({
+    success: results.every((r) => r.closingStock?.success || r.closingStock?.skipped),
+    periodMonth,
+    results,
+    status: accountingSync.getPublicStatus(),
+  });
+});
+
 app.post("/api/alerts/stock-email/test", requireManager, async (_req, res) => {
   try {
     const result = await sendStockLevelEmailAlerts({ forTest: true });
@@ -3244,6 +3352,51 @@ function scheduleStockAlertEmailDailyLoop() {
     `[env] Stock alert email: ${stockAlertMailEnabled ? "ON" : "OFF"}; one digest per day at ${hh}:${mm} (all workspaces, server local time, TZ=${tz}). Next run in ~${nextMin} min [scheduler-v3].`
   );
   setTimeout(tick, firstDelay);
+}
+
+function scheduleAccountingSyncDailyLoop() {
+  const { hour, minute } = parseStockAlertDailyAt(process.env.ACCOUNTING_SYNC_DAILY_AT || "23:15");
+  const hh = String(hour).padStart(2, "0");
+  const mm = String(minute).padStart(2, "0");
+  const tick = () => {
+    (async () => {
+      if (!accountingSync) return;
+      await accountingSync.runScheduledAccountingSync().catch((err) => {
+        console.error("[accounting] scheduled sync error:", err?.message || err);
+      });
+    })()
+      .catch(() => {})
+      .finally(() => {
+        const delay = msUntilNextStockAlertDailyRun(hour, minute);
+        setTimeout(tick, Math.max(60_000, delay));
+      });
+  };
+  const firstDelay = msUntilNextStockAlertDailyRun(hour, minute);
+  const nextMin = Math.max(1, Math.round(firstDelay / 60000));
+  const tz = String(process.env.TZ || "").trim() || "(default UTC)";
+  console.log(
+    `[env] Accounting sync: ${isAccountingConfigured() ? "configured" : "NOT configured"}; daily at ${hh}:${mm} (TZ=${tz}). Next run in ~${nextMin} min. Base=${getAccountingBaseUrl() || "(unset)"}`
+  );
+  setTimeout(tick, firstDelay);
+}
+
+function initAccountingSyncController() {
+  accountingSync = createAccountingSyncController({
+    bindCompanyData,
+    getActiveCompanyId: () => activeCompanyId,
+    getFactoryItems: () => factoryItems,
+    getFactoryStockIns: () => factoryStockIns,
+    getFactoryStockOuts: () => factoryStockOuts,
+    getStockAvailability: () => stockAvailability,
+    getEquipment: () => equipment,
+    computeFactoryCurrentStock,
+    getSyncState: () => accountingSyncState,
+    setSyncState: (next) => {
+      accountingSyncState = normalizeAccountingSyncState(next);
+    },
+    persistData,
+  });
+  return accountingSync;
 }
 
 // ─── Factory Inventory Module (trust_factory workspace only) ────────────────
@@ -3717,25 +3870,37 @@ app.get("/api/health", (_req, res) => {
 
 // SPA fallback: refresh on /factory/* (and other app routes) must not 404.
 // - If dist/ exists, serve the built app (combined API+frontend).
-// - In local dev there is no dist/; Express was returning a blank "Not Found" page
-//   when the UI was opened on PORT (3001) instead of Vite (5173). Redirect those
-//   page requests to Vite so refresh keeps the same Factory Inventory URL.
+// - In production without dist/, redirect page requests to FRONTEND_URL / CORS_ORIGIN.
+// - In local dev there is no dist/; redirect those page requests to Vite.
 const DIST_DIR = path.join(__dirname, "..", "dist");
+const DIST_INDEX = path.join(DIST_DIR, "index.html");
+if (fs.existsSync(DIST_INDEX)) {
+  app.use(express.static(DIST_DIR, { index: false, fallthrough: true }));
+}
+
+function productionFrontendOrigin() {
+  const raw = String(process.env.FRONTEND_URL || process.env.CORS_ORIGIN || "")
+    .split(",")[0]
+    .trim();
+  if (!raw || raw === "*") return "";
+  return raw.replace(/\/+$/, "");
+}
+
 app.use((req, res, next) => {
   if (req.method !== "GET" && req.method !== "HEAD") return next();
   const p = String(req.path || "");
   if (p.startsWith("/api") || p.startsWith("/uploads")) return next();
-  const indexFile = path.join(DIST_DIR, "index.html");
-  if (fs.existsSync(indexFile)) {
-    if (p.includes(".") && !p.endsWith(".html")) {
-      const asset = path.join(DIST_DIR, p);
-      if (fs.existsSync(asset)) return res.sendFile(asset);
-      return next();
-    }
-    return res.sendFile(indexFile);
+  if (fs.existsSync(DIST_INDEX)) {
+    return res.sendFile(DIST_INDEX);
   }
-  if (String(process.env.NODE_ENV || "").toLowerCase() === "production") return next();
-  const vitePort = String(process.env.VITE_DEV_PORT || "5173").trim() || "5173";
+  if (String(process.env.NODE_ENV || "").toLowerCase() === "production") {
+    const frontend = productionFrontendOrigin();
+    if (frontend) {
+      return res.redirect(302, `${frontend}${req.originalUrl || p || "/"}`);
+    }
+    return next();
+  }
+  const vitePort = String(process.env.VITE_DEV_PORT || "5180").trim() || "5180";
   const dest = `http://127.0.0.1:${vitePort}${req.originalUrl || p || "/"}`;
   return res.redirect(302, dest);
 });
@@ -3755,10 +3920,12 @@ async function startServer() {
 
   hydrateGlobalStockAlertDigestDateFromCompanies();
   seedFactoryIfEmpty();
+  initAccountingSyncController();
 
   app.listen(PORT, () => {
     console.log(`Inventory Control System API running at http://localhost:${PORT}`);
     scheduleStockAlertEmailDailyLoop();
+    scheduleAccountingSyncDailyLoop();
   });
 }
 
