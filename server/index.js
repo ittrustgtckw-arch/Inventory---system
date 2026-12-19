@@ -3297,8 +3297,24 @@ app.post("/api/accounting/sync/run", requireManager, async (req, res) => {
     details: `company=${rawCompany}; period=${periodMonth}; includeAssets=${includeAssets}`,
   });
 
+  const ok = results.every(
+    (r) =>
+      (r.closingStock?.success || r.closingStock?.skipped) &&
+      (!includeAssets || r.fixedAssets?.success || r.fixedAssets?.skipped)
+  );
+  const failParts = [];
+  for (const r of results) {
+    if (r.closingStock && !r.closingStock.success && !r.closingStock.skipped) {
+      failParts.push(`${r.company} closing stock: ${r.closingStock.error || "failed"}`);
+    }
+    if (includeAssets && r.fixedAssets && !r.fixedAssets.success && !r.fixedAssets.skipped) {
+      failParts.push(`${r.company} fixed assets: ${r.fixedAssets.error || "failed"}`);
+    }
+  }
+
   res.json({
-    success: results.every((r) => r.closingStock?.success || r.closingStock?.skipped),
+    success: ok,
+    message: ok ? "Accounting sync completed for GTC and FACTORY." : failParts.join(" | ") || "Accounting sync failed.",
     periodMonth,
     results,
     status: accountingSync.getPublicStatus(),

@@ -71,7 +71,7 @@ class AccountingClient {
     if (!username || !password) {
       throw new Error("Accounting auth missing: set ACCOUNTING_API_TOKEN or ACCOUNTING_API_USERNAME/PASSWORD.");
     }
-    const data = await this._requestRaw("POST", "/api/login", {
+    const data = await this._requestRaw("POST", "/api/auth/login", {
       body: { username, password },
       auth: false,
       retries: 1,

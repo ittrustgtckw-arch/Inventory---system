@@ -193,10 +193,26 @@ export const Alerts: React.FC = () => {
       const data = await res.json().catch(() => ({}));
       if (!res.ok || data?.success === false) {
         setAccountingSyncState("err");
+        const resultErrors = Array.isArray(data?.results)
+          ? data.results
+              .flatMap((row: { company?: string; closingStock?: { error?: string; success?: boolean }; fixedAssets?: { error?: string; success?: boolean } | null }) => {
+                const parts: string[] = [];
+                if (row?.closingStock && row.closingStock.success === false && row.closingStock.error) {
+                  parts.push(`${row.company || "Company"} closing stock: ${row.closingStock.error}`);
+                }
+                if (row?.fixedAssets && row.fixedAssets.success === false && row.fixedAssets.error) {
+                  parts.push(`${row.company || "Company"} fixed assets: ${row.fixedAssets.error}`);
+                }
+                return parts;
+              })
+              .filter(Boolean)
+          : [];
         setAccountingSyncMessage(
           typeof data?.message === "string" && data.message.trim()
             ? data.message
-            : `Accounting sync failed (HTTP ${res.status}).`
+            : resultErrors.length
+              ? resultErrors.join(" | ")
+              : `Accounting sync failed (HTTP ${res.status}).`
         );
         if (data?.status) setAccountingStatus(data.status);
         return;
