@@ -103,7 +103,7 @@ function roundMoney(n) {
 function buildClosingStockLines({ companyId, factoryItems, factoryStockIns, factoryStockOuts, stockAvailability, computeFactoryCurrentStock }) {
   if (companyId === "trust_factory") {
     return (factoryItems || []).map((item) => {
-      const qty = Number(computeFactoryCurrentStock(item.itemCode) || 0);
+      const qty = Math.max(0, Number(computeFactoryCurrentStock(item.itemCode) || 0));
       const unitCost = roundMoney(item.unitCost || 0);
       const value = roundMoney(qty * unitCost);
       return {

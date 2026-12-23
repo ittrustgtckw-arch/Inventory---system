@@ -65,6 +65,15 @@ function translateAlertMessage(t: (k: string, o?: any) => string, msg: string) {
     [/^Maintenance overdue for (.+)\.?$/i, (m) => t("alertsPage.msgMaintenanceOverdue", { name: m[1] })],
     [/^Delivery due for (.+)\.?$/i, (m) => t("alertsPage.msgDeliveryDue", { name: m[1] })],
     [/^Stock level is critical: no items currently in stock\.?$/i, () => t("alertsPage.msgStockCriticalEmpty")],
+    [/^Factory stock critical: no items with positive on-hand quantity\.?$/i, () => t("alertsPage.msgFactoryStockCriticalEmpty")],
+    [
+      /^(\d+) factory item\(s\) at or below minimum stock level\.?$/i,
+      (m) => t("alertsPage.msgFactoryReorderSummary", { count: m[1] }),
+    ],
+    [
+      /^Factory stock out for ([A-Z0-9-]+) \((.+)\): on-hand (-?\d+(?:\.\d+)?) (.+)\.?$/i,
+      (m) => t("alertsPage.msgFactoryStockOut", { code: m[1], name: m[2], qty: m[3], unit: m[4] }),
+    ],
     [/^Stock level is critical for (.+) \(1 item remaining\)\.?$/i, (m) => t("alertsPage.msgStockCriticalOne", { name: m[1] })],
     [/^Stock level is low for (.+) \((\d+) items remaining\)\.?$/i, (m) => t("alertsPage.msgStockLowMany", { name: m[1], count: m[2] })],
   ];

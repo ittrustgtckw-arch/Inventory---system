@@ -70,7 +70,7 @@ export const FactoryReorderAlerts: React.FC = () => {
                   <th>Item Code</th><th>Description</th><th>Category</th><th>Unit</th>
                   <th style={{ textAlign: "right" }}>Current</th>
                   <th style={{ textAlign: "right" }}>Min Level</th>
-                  <th style={{ textAlign: "right" }}>Order Qty</th>
+                  <th style={{ textAlign: "right" }} title="Max of shortage to minimum and standard reorder batch">Order Qty</th>
                   <th style={{ textAlign: "right" }}>Unit Cost</th>
                   <th style={{ textAlign: "right" }}>Est. Cost</th>
                   <th>Supplier</th>

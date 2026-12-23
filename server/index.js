@@ -679,7 +679,55 @@ function getSmtpTransporter() {
   return smtpTransporter;
 }
 
+function buildFactoryStockLevelAlerts(today) {
+  const alerts = [];
+  if (!factoryItems.length) return alerts;
+  const rows = factoryItems.map((item) => computeFactoryDashboardRow(item));
+  const withPositiveStock = rows.filter((r) => r.currentStock > 0);
+  if (withPositiveStock.length === 0) {
+    alerts.push({
+      type: "factory_stock_critical",
+      severity: "high",
+      entityType: "factory_inventory",
+      entityId: "factory",
+      entityName: "Factory inventory",
+      dueDate: today,
+      message: "Factory stock critical: no items with positive on-hand quantity.",
+    });
+  }
+  const reorderRows = rows.filter((r) => r.status === "REORDER");
+  if (reorderRows.length > 0) {
+    alerts.push({
+      type: "factory_reorder_summary",
+      severity: reorderRows.some((r) => r.currentStock <= 0) ? "high" : "medium",
+      entityType: "factory_inventory",
+      entityId: "reorder",
+      entityName: "Factory reorder",
+      dueDate: today,
+      message: `${reorderRows.length} factory item(s) at or below minimum stock level.`,
+      count: reorderRows.length,
+    });
+  }
+  rows
+    .filter((r) => r.status === "REORDER" && r.currentStock <= 0)
+    .forEach((r) => {
+      alerts.push({
+        type: "factory_stock_item_critical",
+        severity: "high",
+        entityType: "factory_inventory",
+        entityId: r.itemCode,
+        entityName: r.itemCode,
+        dueDate: today,
+        message: `Factory stock out for ${r.itemCode} (${r.description}): on-hand ${r.currentStock} ${r.unit}.`,
+      });
+    });
+  return alerts;
+}
+
 function buildStockLevelAlerts(today) {
+  if (activeCompanyId === "trust_factory") {
+    return buildFactoryStockLevelAlerts(today);
+  }
   const alerts = [];
   if (stockAvailability.length === 0) {
     alerts.push({
@@ -963,7 +1011,10 @@ async function sendStockLevelEmailDigestForAllCompanies() {
       companyStates.push({
         companyId,
         name: companyTitle[companyId] || companyId,
-        hasStock: Array.isArray(stockAvailability) && stockAvailability.length > 0,
+        hasStock:
+          companyId === "trust_factory"
+            ? factoryItems.some((item) => computeFactoryCurrentStock(item.itemCode) > 0)
+            : Array.isArray(stockAvailability) && stockAvailability.length > 0,
       });
     }
     if (allCompaniesAlreadySent) {
@@ -1030,7 +1081,11 @@ ${stockOk.length ? `<p style="margin:0 0 10px;font-size:14px;color:#334155;"><st
     for (const companyId of COMPANY_IDS) {
       bindCompanyData(companyId);
       stockAlertEmailLastDailyDate = today;
-      if (!stockAvailability.length) stockAlertEmailLastSentAt.set(`digest:no_stock:${companyId}`, now);
+      const noStock =
+        companyId === "trust_factory"
+          ? !factoryItems.some((item) => computeFactoryCurrentStock(item.itemCode) > 0)
+          : !stockAvailability.length;
+      if (noStock) stockAlertEmailLastSentAt.set(`digest:no_stock:${companyId}`, now);
       persistData();
     }
     bindCompanyData(previousCompany);
@@ -3448,50 +3503,115 @@ function requireFactoryCompany(req, res, next) {
   next();
 }
 
+function normalizeFactoryItemCode(raw) {
+  return String(raw || "").trim().toUpperCase();
+}
+
+function factoryItemCodeEquals(a, b) {
+  return normalizeFactoryItemCode(a) === normalizeFactoryItemCode(b);
+}
+
 function computeFactoryCurrentStock(itemCode) {
-  const item = factoryItems.find((i) => i.itemCode === itemCode);
+  const code = normalizeFactoryItemCode(itemCode);
+  const item = factoryItems.find((i) => normalizeFactoryItemCode(i.itemCode) === code);
   if (!item) return 0;
-  const totalIn = factoryStockIns.filter((r) => r.itemCode === itemCode).reduce((s, r) => s + Number(r.qtyIn || 0), 0);
-  const totalOut = factoryStockOuts.filter((r) => r.itemCode === itemCode).reduce((s, r) => s + Number(r.qtyOut || 0), 0);
+  const key = normalizeFactoryItemCode(item.itemCode);
+  const totalIn = factoryStockIns
+    .filter((r) => normalizeFactoryItemCode(r.itemCode) === key)
+    .reduce((s, r) => s + Number(r.qtyIn || 0), 0);
+  const totalOut = factoryStockOuts
+    .filter((r) => normalizeFactoryItemCode(r.itemCode) === key)
+    .reduce((s, r) => s + Number(r.qtyOut || 0), 0);
   return Number(item.openingStock || 0) + totalIn - totalOut;
+}
+
+function computeFactoryQtyToProcure(currentStock, minStockLevel, reorderQty) {
+  const min = Number(minStockLevel || 0);
+  const current = Number(currentStock || 0);
+  const shortage = Math.max(0, min - current);
+  const batch = Math.max(0, Number(reorderQty || 0));
+  return Math.max(shortage, batch);
+}
+
+function computeFactoryStockValue(currentStock, unitCost) {
+  return Math.max(0, Number(currentStock || 0)) * Number(unitCost || 0);
 }
 
 function computeFactoryDashboardRow(item) {
   const currentStock = computeFactoryCurrentStock(item.itemCode);
   const min = Number(item.minStockLevel || 0);
   const status = currentStock <= min ? "REORDER" : "OK";
+  const qtyToProcure = status === "REORDER" ? computeFactoryQtyToProcure(currentStock, min, item.reorderQty) : 0;
   return {
     ...item,
     currentStock,
     status,
-    qtyToProcure: status === "REORDER" ? Number(item.reorderQty || 0) : 0,
-    stockValue: currentStock * Number(item.unitCost || 0),
+    qtyToProcure,
+    stockNegative: currentStock < 0,
+    stockValue: computeFactoryStockValue(currentStock, item.unitCost),
   };
 }
 
+function listLiveFactoryReorderAlerts() {
+  return factoryItems
+    .map((item) => computeFactoryDashboardRow(item))
+    .filter((row) => row.status === "REORDER")
+    .map((row) => {
+      const persisted = factoryReorderAlerts.find(
+        (a) => factoryItemCodeEquals(a.itemCode, row.itemCode) && !a.acknowledged
+      );
+      const qtyToProcure = row.qtyToProcure;
+      const unitCost = Number(row.unitCost || 0);
+      return {
+        id: persisted?.id || row.itemCode,
+        itemCode: row.itemCode,
+        description: row.description,
+        category: row.category,
+        unit: row.unit,
+        currentStock: row.currentStock,
+        minStockLevel: row.minStockLevel,
+        qtyToProcure,
+        unitCost,
+        supplier: row.supplier,
+        estimatedCost: qtyToProcure * unitCost,
+        triggeredAt: persisted?.triggeredAt || new Date().toISOString(),
+        acknowledged: false,
+        hasPendingRequest: pendingProcurementRequests.some(
+          (p) => factoryItemCodeEquals(p.itemCode, row.itemCode) && !p.sentToTrust
+        ),
+      };
+    });
+}
+
 function checkAndCreateFactoryReorderAlert(itemCode) {
-  const item = factoryItems.find((i) => i.itemCode === itemCode);
+  const item = factoryItems.find((i) => factoryItemCodeEquals(i.itemCode, itemCode));
   if (!item) return;
   const row = computeFactoryDashboardRow(item);
   if (row.status !== "REORDER") {
-    const idx = factoryReorderAlerts.findIndex((a) => a.itemCode === itemCode && !a.acknowledged);
+    const idx = factoryReorderAlerts.findIndex((a) => factoryItemCodeEquals(a.itemCode, itemCode) && !a.acknowledged);
     if (idx !== -1) factoryReorderAlerts.splice(idx, 1);
     return;
   }
-  const existing = factoryReorderAlerts.find((a) => a.itemCode === itemCode && !a.acknowledged);
-  if (existing) return;
+  const existing = factoryReorderAlerts.find((a) => factoryItemCodeEquals(a.itemCode, itemCode) && !a.acknowledged);
+  if (existing) {
+    existing.currentStock = row.currentStock;
+    existing.qtyToProcure = row.qtyToProcure;
+    existing.unitCost = item.unitCost;
+    existing.estimatedCost = row.qtyToProcure * Number(item.unitCost || 0);
+    return;
+  }
   const alert = {
     id: id(),
-    itemCode,
+    itemCode: item.itemCode,
     description: item.description,
     category: item.category,
     unit: item.unit,
     currentStock: row.currentStock,
     minStockLevel: item.minStockLevel,
-    qtyToProcure: item.reorderQty,
+    qtyToProcure: row.qtyToProcure,
     unitCost: item.unitCost,
     supplier: item.supplier,
-    estimatedCost: Number(item.reorderQty || 0) * Number(item.unitCost || 0),
+    estimatedCost: row.qtyToProcure * Number(item.unitCost || 0),
     triggeredAt: new Date().toISOString(),
     acknowledged: false,
   };
@@ -3499,9 +3619,9 @@ function checkAndCreateFactoryReorderAlert(itemCode) {
   const procPayload = {
     id: id(),
     source: "crane_factory_reorder",
-    itemCode,
+    itemCode: item.itemCode,
     description: item.description,
-    quantity: item.reorderQty,
+    quantity: row.qtyToProcure,
     unit: item.unit,
     estimatedUnitCost: item.unitCost,
     supplierHint: item.supplier,
@@ -3569,6 +3689,23 @@ app.put("/api/factory/items/:itemCode", requireCanEdit, requireFactoryCompany, (
   if (category && !FACTORY_CATEGORIES.includes(category)) {
     return res.status(400).json({ success: false, message: `category must be one of: ${FACTORY_CATEGORIES.join(", ")}.` });
   }
+  if (openingStock != null) {
+    const newOpening = Number(openingStock);
+    const key = normalizeFactoryItemCode(factoryItems[idx].itemCode);
+    const totalIn = factoryStockIns
+      .filter((r) => normalizeFactoryItemCode(r.itemCode) === key)
+      .reduce((s, r) => s + Number(r.qtyIn || 0), 0);
+    const totalOut = factoryStockOuts
+      .filter((r) => normalizeFactoryItemCode(r.itemCode) === key)
+      .reduce((s, r) => s + Number(r.qtyOut || 0), 0);
+    const projected = newOpening + totalIn - totalOut;
+    if (projected < 0) {
+      return res.status(400).json({
+        success: false,
+        message: `Cannot set opening stock to ${newOpening} — current stock would be negative (projected: ${projected}). Adjust stock in/out first.`,
+      });
+    }
+  }
   factoryItems[idx] = {
     ...factoryItems[idx],
     ...(description != null ? { description: String(description).trim() } : {}),
@@ -3622,6 +3759,9 @@ app.post("/api/factory/stock-in", requireCanEdit, requireFactoryCompany, async (
     return res.status(400).json({ success: false, message: `source must be one of: ${FACTORY_STOCK_IN_SOURCES.join(", ")}.` });
   }
   const effectiveUnitCost = unitCost != null ? Number(unitCost) : Number(item.unitCost || 0);
+  if (effectiveUnitCost > 0) {
+    item.unitCost = effectiveUnitCost;
+  }
   const record = {
     id: id(), itemCode: code, description: item.description, category: item.category, unit: item.unit,
     qtyIn: qty, date: String(date).trim(), unitCost: effectiveUnitCost, totalValue: qty * effectiveUnitCost,
@@ -3713,6 +3853,10 @@ app.put("/api/factory/stock-in/:id", requireCanEdit, requireFactoryCompany, (req
     lastModifiedBy: req.user?.displayName || req.user?.username || req.user?.role || "User",
     lastModificationReason: reason,
   };
+  const masterItem = factoryItems.find((i) => factoryItemCodeEquals(i.itemCode, existing.itemCode));
+  if (masterItem && nextUnitCost > 0) {
+    masterItem.unitCost = nextUnitCost;
+  }
   checkAndCreateFactoryReorderAlert(existing.itemCode);
   persistData();
   logActivity(req.user, {
@@ -3849,14 +3993,15 @@ app.get("/api/factory/monthly-consumption", requireAuth, requireFactoryCompany, 
   const year = Number(req.query.year || new Date().getFullYear());
   const months = Array.from({ length: 12 }, (_, i) => i + 1);
   const result = factoryItems.map((item) => {
+    const itemKey = normalizeFactoryItemCode(item.itemCode);
     const monthlyQty = Object.fromEntries(
       months.map((m) => {
-        const key = String(m).padStart(2, "0");
-        const prefix = `${year}-${key}`;
+        const monthKey = String(m).padStart(2, "0");
+        const prefix = `${year}-${monthKey}`;
         const total = factoryStockOuts
-          .filter((r) => r.itemCode === item.itemCode && String(r.date || "").startsWith(prefix))
+          .filter((r) => normalizeFactoryItemCode(r.itemCode) === itemKey && String(r.date || "").startsWith(prefix))
           .reduce((s, r) => s + Number(r.qtyOut || 0), 0);
-        return [key, total];
+        return [monthKey, total];
       })
     );
     const yearTotal = Object.values(monthlyQty).reduce((s, v) => s + Number(v), 0);
@@ -3867,12 +4012,7 @@ app.get("/api/factory/monthly-consumption", requireAuth, requireFactoryCompany, 
 
 // ── Reorder Alerts ──
 app.get("/api/factory/reorder-alerts", requireAuth, requireFactoryCompany, (_req, res) => {
-  const open = factoryReorderAlerts.filter((a) => !a.acknowledged).map((a) => ({
-    ...a,
-    currentStock: computeFactoryCurrentStock(a.itemCode),
-    hasPendingRequest: pendingProcurementRequests.some((p) => p.itemCode === a.itemCode && !p.sentToTrust),
-  }));
-  res.json(open);
+  res.json(listLiveFactoryReorderAlerts());
 });
 
 // ── Pending Procurement Requests ──
